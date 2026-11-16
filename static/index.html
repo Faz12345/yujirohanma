@@ -131,6 +131,17 @@
     display: flex; align-items: center; gap: 20px;
   }
 
+  .account-links { display: flex; align-items: center; gap: 10px; }
+  .account-links a {
+    color: var(--text-mid); font-size: 0.62rem; letter-spacing: 0.08em;
+    text-decoration: none; text-transform: uppercase;
+  }
+  .account-links a:hover { color: var(--teal); }
+  @media (max-width: 700px) {
+    .header-status { gap: 8px; flex-wrap: wrap; justify-content: flex-end; }
+    .account-links { width: 100%; justify-content: flex-end; }
+  }
+
   .status-pill {
     display: flex; align-items: center; gap: 7px;
     padding: 5px 12px;
@@ -486,6 +497,7 @@
     border-radius: 8px;
     font-size: 0.78rem;
     line-height: 1.65;
+    white-space: pre-line;
   }
 
   .msg.patient .msg-body {
@@ -1012,6 +1024,15 @@
   .severity-badge.mild {
     background: rgba(0,210,180,0.08); border: 1px solid rgba(0,210,180,0.2); color: var(--teal);
   }
+  .severity-badge.uncertain {
+    background: rgba(255,184,77,0.08); border: 1px solid rgba(255,184,77,0.25); color: var(--amber);
+  }
+  .triage-details {
+    margin-top: 8px;
+    color: var(--text-mid);
+    font: 0.66rem/1.6 var(--mono);
+  }
+  .triage-details div { margin-top: 3px; }
 
   /* ── Auto-call alert banner ─────────────────────── */
   .auto-call-banner {
@@ -1128,6 +1149,11 @@
         </svg>
         <span id="twilioBadgeText">Twilio</span>
       </div>
+      <nav class="account-links" aria-label="Account">
+        <a href="/login">Log in</a>
+        <a href="/signup">Sign up</a>
+        <a href="/admin/login">Admin</a>
+      </nav>
     </div>
   </header>
 
@@ -1275,7 +1301,7 @@
         </div>
         <div class="contact-hint">
           <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
-          If a critical condition is detected, MediBot will automatically call this number via Twilio.
+          If a moderate or critical condition is detected, MediBot will automatically call this number via Twilio.
         </div>
 
         <div class="query-section">
@@ -1347,7 +1373,7 @@
         <div class="auto-call-banner" id="autoCallBanner">
           <div class="auto-call-icon">🚨</div>
           <div class="auto-call-text">
-            <div class="auto-call-title">Critical Condition Detected — Emergency Call Placed</div>
+            <div class="auto-call-title">Emergency Call Started</div>
             <div class="auto-call-body" id="autoCallBody">MediBot has automatically called your emergency contact.</div>
             <div class="auto-call-meta" id="autoCallMeta"></div>
           </div>
@@ -1521,6 +1547,18 @@ function toast(msg, isErr = false) {
 }
 
 /* ── Image handling ──────────────────────────────── */
+const AUTH_TOKEN_KEY = 'medibot_access_token';
+
+function authHeaders(extra = {}) {
+  const token = sessionStorage.getItem(AUTH_TOKEN_KEY);
+  return Object.assign({}, extra, token ? { Authorization: `Bearer ${token}` } : {});
+}
+
+function expireAuthIfUnauthorized(response) {
+  if (response.status !== 401) return;
+  sessionStorage.removeItem(AUTH_TOKEN_KEY);
+}
+
 function triggerImageUpload() {
   document.getElementById('imageInput').click();
 }
@@ -1647,41 +1685,61 @@ async function analyze() {
   if (patientName)      fd.append('patient_name', patientName);
 
   try {
-    const res  = await fetch('/api/analyze', { method: 'POST', body: fd });
+    const res  = await fetch('/api/analyze', {
+      method: 'POST', headers: authHeaders(), body: fd
+    });
     const data = await res.json();
+    expireAuthIfUnauthorized(res);
 
     thinking.classList.remove('visible');
 
     if (data.error) {
-      toast(data.error, true);
+      toast(res.status === 401 ? 'Please sign in at /login to continue.' : data.error, true);
     } else {
       // Severity
-      const severity = data.severity || 'mild';
-      addMessage('doctor', data.doctor_response, data.mcp_tools_used || [], severity, data.severity_reason || '');
+      const severity = data.severity || 'uncertain';
+      addMessage(
+        'doctor',
+        data.doctor_response,
+        data.mcp_tools_used || [],
+        severity,
+        data.severity_reason || '',
+        data.severity_confidence || 'low',
+        data.image_findings || '',
+        data.recommended_action || ''
+      );
 
       // Update response badge with severity
       const badge = document.getElementById('responseBadge');
       badge.innerHTML = `<span class="severity-badge ${severity}">${severityIcon(severity)} ${severity}</span>`;
+      badge.title = `${data.severity_reason || ''} Model-estimated confidence: ${data.severity_confidence || 'low'} (not clinically validated).`;
 
       // Auto-call banner
       if (data.auto_called) {
         const contact = emergencyContact || 'your emergency contact';
         document.getElementById('autoCallBody').textContent =
-          `MediBot automatically called ${contact} because a critical condition was detected: ${data.severity_reason}`;
+          `MediBot started an emergency call to ${contact} because a ${severity} condition was detected: ${data.severity_reason}`;
         const er = data.emergency_result || {};
         document.getElementById('autoCallMeta').textContent =
-          `Call SID: ${er.call_sid || 'n/a'} · SMS: ${er.sms_status || 'n/a'}`;
+          `Call status: ${er.call_status || 'initiated'} · SMS: ${er.sms_status || 'not sent'}`;
         document.getElementById('autoCallBanner').classList.add('visible');
-        toast('🚨 Critical condition — emergency call placed automatically', true);
+        toast(`🚨 ${severity} condition — emergency call started automatically`, true);
         // Start polling call status
         if (er.call_sid) startCallPolling(er.call_sid);
-      } else if (severity === 'critical' && !emergencyContact) {
-        toast('⚠️ Critical condition detected — add an emergency contact number to enable auto-calling', true);
+      } else if (data.emergency_result) {
+        const er = data.emergency_result;
+        const details = (er.errors || []).join('; ');
+        toast(
+          `⚠️ Emergency call could not be confirmed${details ? `: ${details}` : ''}`,
+          true
+        );
+      } else if ((severity === 'moderate' || severity === 'critical') && !emergencyContact) {
+        toast(`⚠️ ${severity} condition detected — add an emergency contact number to enable auto-calling`, true);
       }
 
       // Critical cases request GPS immediately; moderate cases wait for the
       // patient to press the button so location access is always intentional.
-      if (severity === 'critical' || severity === 'moderate') {
+      if (severity === 'critical' || severity === 'moderate' || severity === 'uncertain') {
         showNearbyCare(severity);
         if (severity === 'critical') findNearbyDoctors();
       }
@@ -1712,7 +1770,10 @@ async function analyze() {
 }
 
 function severityIcon(s) {
-  return s === 'critical' ? '🔴' : s === 'moderate' ? '🟡' : '🟢';
+  return s === 'critical' ? '🔴'
+    : s === 'moderate' ? '🟡'
+    : s === 'mild' ? '🟢'
+    : '⚪';
 }
 
 function showNearbyCare(severity) {
@@ -1720,8 +1781,10 @@ function showNearbyCare(severity) {
   const status = document.getElementById('nearbyStatus');
   panel.classList.add('visible');
   status.textContent = severity === 'critical'
-    ? 'Critical symptoms detected. Allow location access to locate nearby hospitals. If this is life-threatening, call local emergency services now.'
-    : 'Urgent symptoms detected. Share your location to find nearby hospitals, clinics, and doctors.';
+    ? 'Possible emergency: call local emergency services now. Share location to find nearby hospitals only if it is safe to do so.'
+    : severity === 'moderate'
+    ? 'This assessment suggests prompt medical review. Share your location to find nearby hospitals, clinics, and doctors.'
+    : 'The symptoms or image could not be assessed confidently. Seek clinical advice; call local emergency services for severe or rapidly worsening symptoms.';
 }
 
 async function findNearbyDoctors() {
@@ -1781,7 +1844,16 @@ function animateThinking() {
   }, 1400);
 }
 
-function addMessage(role, text, tools = [], severity = '', severityReason = '') {
+function addMessage(
+  role,
+  text,
+  tools = [],
+  severity = '',
+  severityReason = '',
+  severityConfidence = '',
+  imageFindings = '',
+  recommendedAction = ''
+) {
   const log = document.getElementById('chatLog');
   const div = document.createElement('div');
   div.className = `msg ${role}`;
@@ -1793,7 +1865,13 @@ function addMessage(role, text, tools = [], severity = '', severityReason = '') 
     : '';
 
   const severityHtml = (role === 'doctor' && severity)
-    ? `<div style="margin-top:6px"><span class="severity-badge ${severity}" title="${escHtml(severityReason)}">${severityIcon(severity)} ${severity}</span></div>`
+    ? `<div class="triage-details">
+        <span class="severity-badge ${severity}">${severityIcon(severity)} ${severity}</span>
+        <div>${escHtml(severityReason)}</div>
+        <div>Model-estimated confidence: ${escHtml(severityConfidence)} (not clinically validated).</div>
+        ${imageFindings ? `<div>Image assessment: ${escHtml(imageFindings)}</div>` : ''}
+        ${recommendedAction ? `<div>Next step: ${escHtml(recommendedAction)}</div>` : ''}
+      </div>`
     : '';
 
   div.innerHTML = `
@@ -1961,32 +2039,38 @@ async function triggerEmergency() {
 
     const res  = await fetch('/api/emergency/trigger', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: authHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify(body),
     });
     const data = await res.json();
+    expireAuthIfUnauthorized(res);
 
-    if (data.errors && data.errors.length) {
-      toast('Emergency call error: ' + data.errors[0], true);
-    }
-
-    if (data.call_sid) {
-      _currentCallSid = data.call_sid;
-      document.getElementById('callSidText').textContent = `SID: ${data.call_sid}`;
-      updateCallStatusUI(data.call_status || 'queued');
-      startCallPolling(data.call_sid);
-      toast('📞 Emergency call placed successfully');
-    } else {
+    if (res.status === 401) {
+      toast('Please sign in at /login to place an emergency call.', true);
       updateCallStatusUI('failed');
-      toast('Call could not be placed — check Twilio config', true);
-    }
-
-    if (data.sms_sid) {
-      document.getElementById('smsStatusVal').textContent = data.sms_status || 'sent';
-      document.getElementById('smsStatusVal').style.color = 'var(--teal)';
     } else {
-      document.getElementById('smsStatusVal').textContent = 'failed';
-      document.getElementById('smsStatusVal').style.color = 'var(--red)';
+      if (data.errors && data.errors.length) {
+        toast('Emergency call error: ' + data.errors[0], true);
+      }
+
+      if (data.call_sid) {
+        _currentCallSid = data.call_sid;
+        document.getElementById('callSidText').textContent = `SID: ${data.call_sid}`;
+        updateCallStatusUI(data.call_status || 'queued');
+        startCallPolling(data.call_sid);
+        toast('📞 Emergency call placed successfully');
+      } else {
+        updateCallStatusUI('failed');
+        toast('Call could not be placed — check Twilio config', true);
+      }
+
+      if (data.sms_sid) {
+        document.getElementById('smsStatusVal').textContent = data.sms_status || 'sent';
+        document.getElementById('smsStatusVal').style.color = 'var(--teal)';
+      } else {
+        document.getElementById('smsStatusVal').textContent = 'failed';
+        document.getElementById('smsStatusVal').style.color = 'var(--red)';
+      }
     }
 
   } catch (err) {
@@ -2010,8 +2094,12 @@ function startCallPolling(sid) {
 
   _callPollInterval = setInterval(async () => {
     try {
-      const res  = await fetch(`/api/emergency/call-status/${sid}`);
+      const res  = await fetch(`/api/emergency/call-status/${sid}`, {
+        headers: authHeaders()
+      });
       const data = await res.json();
+      expireAuthIfUnauthorized(res);
+      if (!res.ok) throw new Error(data.error || 'Could not read call status.');
       if (data.status) {
         updateCallStatusUI(data.status);
         if (TERMINAL.has(data.status)) {

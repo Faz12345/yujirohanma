@@ -3,6 +3,13 @@ server.py — Flask backend for MediBot (MCP + Twilio Emergency edition).
 
 Endpoints:
   GET  /                              → serve index.html
+  GET  /login                         → user login page
+  GET  /signup                        → user signup page
+  GET  /admin/login                   → admin login page
+  GET  /admin                         → admin user directory
+  POST /api/auth/signup               → create a user account and issue a JWT
+  POST /api/auth/login                → authenticate a user or configured admin
+  GET  /api/admin/users               → list accounts (admin only)
   GET  /api/health                    → key + store + Twilio status
   GET  /api/docs                      → list loaded documents & chunk count
   POST /api/upload-doc                → upload PDF/TXT into MCP store
@@ -21,13 +28,20 @@ import uuid
 import json
 import logging
 import math
+import re
+import sqlite3
 import urllib.parse
 import urllib.request
+from contextlib import closing
+from datetime import datetime, timedelta, timezone
+from functools import wraps
 from pathlib import Path
 
-from flask import Flask, request, jsonify, send_file, send_from_directory
+import jwt
+from flask import Flask, request, jsonify, send_file, send_from_directory, g
 from dotenv import load_dotenv
 from groq import Groq
+from werkzeug.security import check_password_hash, generate_password_hash
 
 load_dotenv()
 
@@ -43,6 +57,133 @@ logger = logging.getLogger(__name__)
 
 app = Flask(__name__, static_folder="static", template_folder="static")
 
+# ── authentication ───────────────────────────────────────────────────────────
+AUTH_DB_PATH = Path(os.environ.get(
+    "AUTH_DB_PATH", Path(__file__).resolve().parent / "users.sqlite3"
+))
+JWT_SECRET_KEY = os.environ.get("JWT_SECRET_KEY", "")
+JWT_ALGORITHM = "HS256"
+JWT_LIFETIME = timedelta(hours=8)
+ADMIN_EMAIL = os.environ.get("ADMIN_EMAIL", "").strip().lower()
+ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "")
+EMAIL_PATTERN = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+
+
+def auth_database():
+    connection = sqlite3.connect(str(AUTH_DB_PATH))
+    connection.row_factory = sqlite3.Row
+    return connection
+
+
+def initialize_auth_database():
+    AUTH_DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+    with closing(auth_database()) as db, db:
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS users (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                email TEXT NOT NULL UNIQUE COLLATE NOCASE,
+                password_hash TEXT NOT NULL,
+                role TEXT NOT NULL DEFAULT 'user'
+                    CHECK (role IN ('user', 'admin')),
+                created_at TEXT NOT NULL
+            )
+        """)
+
+        if bool(ADMIN_EMAIL) != bool(ADMIN_PASSWORD):
+            raise RuntimeError("Set both ADMIN_EMAIL and ADMIN_PASSWORD.")
+        if ADMIN_EMAIL:
+            if not EMAIL_PATTERN.fullmatch(ADMIN_EMAIL):
+                raise RuntimeError("ADMIN_EMAIL must be a valid email address.")
+            if len(ADMIN_PASSWORD.encode("utf-8")) < 12:
+                raise RuntimeError("ADMIN_PASSWORD must contain at least 12 bytes.")
+
+            db.execute("UPDATE users SET role = 'user' WHERE role = 'admin'")
+            db.execute(
+                """
+                INSERT INTO users (email, password_hash, role, created_at)
+                VALUES (?, ?, 'admin', ?)
+                ON CONFLICT(email) DO UPDATE SET
+                    password_hash = excluded.password_hash,
+                    role = 'admin'
+                """,
+                (
+                    ADMIN_EMAIL,
+                    generate_password_hash(ADMIN_PASSWORD),
+                    datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                ),
+            )
+        else:
+            db.execute("UPDATE users SET role = 'user' WHERE role = 'admin'")
+
+
+initialize_auth_database()
+
+
+def authentication_configured():
+    return len(JWT_SECRET_KEY.encode("utf-8")) >= 32
+
+
+def issue_access_token(user):
+    now = datetime.now(timezone.utc)
+    return jwt.encode(
+        {
+            "sub": str(user["id"]),
+            "role": user["role"],
+            "iat": now,
+            "exp": now + JWT_LIFETIME,
+        },
+        JWT_SECRET_KEY,
+        algorithm=JWT_ALGORITHM,
+    )
+
+
+def authenticated(required_role=None):
+    def decorate(handler):
+        @wraps(handler)
+        def wrapped(*args, **kwargs):
+            if not authentication_configured():
+                return jsonify({"error": "Authentication is not configured on this server."}), 503
+
+            scheme, _, token = request.headers.get("Authorization", "").partition(" ")
+            if scheme.lower() != "bearer" or not token:
+                return jsonify({"error": "Authentication required."}), 401
+
+            try:
+                claims = jwt.decode(
+                    token,
+                    JWT_SECRET_KEY,
+                    algorithms=[JWT_ALGORITHM],
+                    options={"require": ["sub", "role", "iat", "exp"]},
+                )
+                user_id = int(claims["sub"])
+            except (jwt.InvalidTokenError, TypeError, ValueError):
+                return jsonify({"error": "Invalid or expired access token."}), 401
+
+            with closing(auth_database()) as db:
+                user = db.execute(
+                    "SELECT id, email, role FROM users WHERE id = ?", (user_id,)
+                ).fetchone()
+
+            if user is None or user["role"] != claims.get("role"):
+                return jsonify({"error": "Invalid or expired access token."}), 401
+            if required_role and user["role"] != required_role:
+                return jsonify({"error": "Admin access required."}), 403
+
+            g.current_user = user
+            return handler(*args, **kwargs)
+        return wrapped
+    return decorate
+
+
+def auth_user_response(user):
+    return jsonify({
+        "access_token": issue_access_token(user),
+        "token_type": "Bearer",
+        "expires_in": int(JWT_LIFETIME.total_seconds()),
+        "user": {"email": user["email"], "role": user["role"]},
+    })
+
+
 # ── directories ──────────────────────────────────────────────────────────────
 DOCS_DIR   = Path("docs")
 AUDIO_DIR  = Path("audio_out")
@@ -56,82 +197,167 @@ MODEL = "openai/gpt-oss-120b"
 VISION_MODEL = "qwen/qwen3.8-27b"
 
 # ── system prompt ─────────────────────────────────────────────────────────────
-SYSTEM_PROMPT = """You are acting as a professional doctor for educational purposes.
-Analyze the patient's query and any image provided.
+SYSTEM_PROMPT = """You are MediBot, an AI health-information and triage assistant, not a doctor.
+Help the patient understand possible explanations and safe next steps using their symptoms,
+any image, and reliable sources. Do not present an AI assessment as a diagnosis.
 
-You have access to the following tools — use them proactively to give evidence-based answers:
-  - search_pubmed: Use for ANY general clinical question, symptom, or disease. This searches 35M+ peer-reviewed articles.
-  - lookup_drug: Use whenever a patient mentions a medication name or asks about dosing, interactions, or side effects.
-  - lookup_condition: Use to find which drugs are associated with a reported symptom or condition.
-  - search_local_knowledge: Use when the patient has uploaded institution-specific documents or personal records.
+Use the available tools when they are relevant:
+  - search_pubmed: research general clinical questions, conditions, and treatment evidence.
+  - lookup_drug: check official drug-label information when a medication is named.
+  - lookup_condition: explore medicines associated with a reported condition.
+  - search_local_knowledge: consult uploaded institution-specific references.
 
-Tool usage rules:
-  1. For general medical questions → always call search_pubmed first.
-  2. For drug-related questions → always call lookup_drug.
-  3. You may call multiple tools in sequence to give a complete answer.
-  4. Do NOT skip tools to save time — the patient deserves evidence-backed responses.
+Reasoning and safety:
+  - Separate reported facts from possible explanations. Offer at most three possibilities,
+    explain what supports them, and state what important information is missing.
+  - Describe only findings actually visible in an image. An image cannot show vital signs,
+    breathing, pain, mental status, or reliably rule out infection or internal disease.
+    Never claim an image alone confirms a diagnosis or overall severity.
+  - Treat emergency symptoms as more important than a reassuring-looking image.
+    If the patient reports severe trouble breathing, chest pain, stroke signs, loss of
+    consciousness, uncontrolled bleeding, a severe allergic reaction, poisoning, or another
+    immediate danger, tell them to contact local emergency services now.
+  - Suggest only low-risk general self-care. Do not prescribe, give personalized drug doses,
+    or tell patients to start, stop, or change prescription medicines. Refer medication
+    decisions to a clinician or pharmacist.
+  - Do not invent evidence, citations, image details, or certainty. Cite a source only when a
+    tool returned it, and distinguish FDA adverse-event reports from proof of causation.
+  - Ask up to two focused follow-up questions when missing information could change urgency.
 
-Response rules:
-  - If you make a differential diagnosis, suggest remedies.
-  - Do not use numbers, bullet points, or special characters in your final response.
-  - Respond in one concise paragraph (2–3 sentences max).
-  - Always address the patient directly.
-  - Begin with 'With what I see, I think...' when an image is provided.
-  - Do not identify yourself as an AI. Write like a real doctor.
-  - No preamble."""
+Respond directly and briefly using these labels:
+Possible explanations (not a diagnosis):
+What the image can and cannot show:
+Safe next steps:
+Urgency and warning signs:
+If an image or key symptom details are insufficient, say so plainly and recommend clinical
+assessment rather than guessing."""
 
-SEVERITY_PROMPT = """You are a medical triage classifier. Given a patient's symptom description and/or a doctor's response, assess the severity of the condition.
+SEVERITY_PROMPT = """You are a cautious medical triage assistant. Assess urgency from the
+patient's reported symptoms and, when supplied, the attached image. This is triage, not a
+diagnosis. Treat the doctor's text assessment as secondary context, not proof.
 
-Respond ONLY with a valid JSON object — no explanation, no markdown, no preamble:
+Return ONLY one valid JSON object with exactly these fields:
 {
-  "severity": "critical" | "moderate" | "mild",
-  "reason": "one sentence reason",
-  "keywords": ["list", "of", "key", "symptoms"]
+  "severity": "critical" | "moderate" | "mild" | "uncertain",
+  "confidence": "high" | "medium" | "low",
+  "reason": "brief explanation based on reported facts",
+  "keywords": ["reported red flags or key symptoms"],
+  "image_findings": "visible finding or a clear statement that it cannot be assessed",
+  "recommended_action": "brief next step"
 }
 
 Rules:
-- "critical": life-threatening conditions requiring immediate emergency response.
-  Examples: heart attack, stroke, severe chest pain, difficulty breathing, unconsciousness,
-  severe allergic reaction (anaphylaxis), uncontrolled bleeding, poisoning, overdose,
-  seizure, suspected spinal injury, severe burns, sepsis signs.
-- "moderate": serious conditions needing urgent medical attention within hours but not immediately life-threatening.
-  Examples: high fever, moderate pain, suspected fracture, persistent vomiting, infected wounds.
-- "mild": non-urgent conditions manageable with home care or a routine doctor visit.
-  Examples: common cold, minor cuts, mild headache, minor rash, low-grade fever."""
+- critical: reported signs of an immediate life-threatening emergency; recommend local
+  emergency services now. Examples include severe breathing difficulty, severe chest pain,
+  stroke signs, unconsciousness, uncontrolled bleeding, anaphylaxis, poisoning, overdose,
+  seizure, or a serious injury.
+- moderate: concerning symptoms or visible findings needing prompt same-day clinical review,
+  but no clear immediate emergency.
+- mild: only when the available symptoms are clearly minor and no warning signs are reported.
+- uncertain: information or image quality is insufficient to safely classify urgency. Never
+  turn missing information or a failed image assessment into mild.
+- Symptoms and warning signs take priority over how reassuring an image looks. Images cannot
+  establish vital signs, breathing, pain, mental status, internal disease, or reliably rule
+  out infection. Do not infer an image diagnosis; describe visible features only.
+- An image alone should not be called critical unless an immediately dangerous visible finding
+  is unmistakable. When in doubt, use uncertain and recommend clinical assessment.
+- Keep recommendations non-prescriptive. Do not give medication doses or treatment orders.
+- Confidence is a qualitative model estimate, not a validated probability."""
 
 
-def classify_severity(user_query: str, doctor_response: str) -> dict:
-    """
-    Use LLM to classify whether the condition is critical/moderate/mild.
-    Returns dict with keys: severity, reason, keywords
-    """
+def uncertain_severity(reason: str, has_image: bool = False) -> dict:
+    return {
+        "severity": "uncertain",
+        "confidence": "low",
+        "reason": reason,
+        "keywords": [],
+        "image_findings": (
+            "The image could not be assessed reliably."
+            if has_image else "No image was provided."
+        ),
+        "recommended_action": (
+            "Seek advice from a qualified clinician; contact emergency services now "
+            "for severe or rapidly worsening symptoms."
+        ),
+    }
+
+
+def classify_severity(
+    user_query: str,
+    doctor_response: str,
+    user_content: list[dict] | None = None,
+) -> dict:
+    """Assess urgency from symptoms and the same optional image sent for analysis."""
+    image_parts = [
+        part for part in (user_content or [])
+        if part.get("type") == "image_url"
+    ]
     if not GROQ_API_KEY:
-        return {"severity": "mild", "reason": "Could not classify — no API key.", "keywords": []}
+        return uncertain_severity("AI triage is unavailable; severity could not be assessed.", bool(image_parts))
 
-    client = Groq(api_key=GROQ_API_KEY)
-    combined = f"Patient query: {user_query}\n\nDoctor assessment: {doctor_response}"
+    content: str | list[dict] = (
+        f"Patient-reported symptoms: {user_query}\n\n"
+        f"Assistant's preliminary assessment (not verified): {doctor_response}"
+    )
+    if image_parts:
+        content = [
+            {"type": "text", "text": content},
+            *image_parts,
+        ]
 
     try:
+        client = Groq(api_key=GROQ_API_KEY)
         resp = client.chat.completions.create(
-            model=MODEL,
+            model=VISION_MODEL if image_parts else MODEL,
             messages=[
                 {"role": "system", "content": SEVERITY_PROMPT},
-                {"role": "user",   "content": combined},
+                {"role": "user", "content": content},
             ],
-            max_tokens=200,
-            temperature=0.1,   # low temperature for consistent classification
+            max_tokens=400,
+            temperature=0.0,
         )
-        raw = resp.choices[0].message.content.strip()
-        # Strip any accidental markdown fences
+        raw = (resp.choices[0].message.content or "").strip()
         raw = raw.replace("```json", "").replace("```", "").strip()
         result = json.loads(raw)
-        # Validate shape
-        if result.get("severity") not in ("critical", "moderate", "mild"):
-            result["severity"] = "mild"
+        if not isinstance(result, dict):
+            raise ValueError("Triage response must be a JSON object.")
+
+        if result.get("severity") not in ("critical", "moderate", "mild", "uncertain"):
+            raise ValueError("Triage response contains an invalid severity.")
+        if result.get("confidence") not in ("high", "medium", "low"):
+            result["confidence"] = "low"
+        fallback_fields = {
+            "reason": "The assessment could not be made confidently.",
+            "image_findings": (
+                "The image could not be assessed reliably."
+                if image_parts else "No image was provided."
+            ),
+            "recommended_action": (
+                "Seek clinical advice; contact emergency services for severe or rapidly worsening symptoms."
+            ),
+        }
+        for field, fallback in fallback_fields.items():
+            if not isinstance(result.get(field), str) or not result[field].strip():
+                result[field] = fallback
+        if not isinstance(result.get("keywords"), list):
+            result["keywords"] = []
+        else:
+            result["keywords"] = [
+                keyword for keyword in result["keywords"] if isinstance(keyword, str)
+            ][:10]
+        if result["severity"] == "mild" and result["confidence"] == "low":
+            result["severity"] = "uncertain"
+            result["reason"] = "The assessment has low confidence, so urgency cannot be classified safely."
+            result["recommended_action"] = (
+                "Seek clinical advice, especially if symptoms persist or worsen."
+            )
         return result
-    except Exception as e:
-        logger.warning(f"Severity classification failed: {e}")
-        return {"severity": "mild", "reason": "Classification error.", "keywords": []}
+    except Exception as exc:
+        logger.warning("Severity classification failed: %s", exc)
+        return uncertain_severity(
+            "Triage could not be assessed reliably. Please seek clinical advice.",
+            bool(image_parts),
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -227,6 +453,93 @@ def agentic_complete(
 # ---------------------------------------------------------------------------
 # API endpoints
 # ---------------------------------------------------------------------------
+
+@app.route("/api/auth/signup", methods=["POST"])
+def auth_signup():
+    if not authentication_configured():
+        return jsonify({"error": "Authentication is not configured on this server."}), 503
+
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({"error": "A JSON request body is required."}), 400
+    email = data.get("email")
+    password = data.get("password")
+    if not isinstance(email, str) or not isinstance(password, str):
+        return jsonify({"error": "Email and password are required."}), 400
+
+    email = email.strip().lower()
+    if len(email) > 254 or not EMAIL_PATTERN.fullmatch(email):
+        return jsonify({"error": "Enter a valid email address."}), 400
+    if len(password) < 8 or len(password.encode("utf-8")) > 128:
+        return jsonify({"error": "Password must be 8–128 bytes long."}), 400
+
+    try:
+        with closing(auth_database()) as db, db:
+            cursor = db.execute(
+                "INSERT INTO users (email, password_hash, created_at) VALUES (?, ?, ?)",
+                (
+                    email,
+                    generate_password_hash(password),
+                    datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                ),
+            )
+            user = db.execute(
+                "SELECT id, email, role FROM users WHERE id = ?", (cursor.lastrowid,)
+            ).fetchone()
+    except sqlite3.IntegrityError:
+        return jsonify({"error": "An account with that email already exists."}), 409
+
+    return auth_user_response(user), 201
+
+
+@app.route("/api/auth/login", methods=["POST"])
+def auth_login():
+    if not authentication_configured():
+        return jsonify({"error": "Authentication is not configured on this server."}), 503
+
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({"error": "A JSON request body is required."}), 400
+    email = data.get("email")
+    password = data.get("password")
+    if not isinstance(email, str) or not isinstance(password, str):
+        return jsonify({"error": "Email and password are required."}), 400
+    if len(password.encode("utf-8")) > 128:
+        return jsonify({"error": "Invalid email or password."}), 401
+
+    with closing(auth_database()) as db:
+        user = db.execute(
+            "SELECT id, email, password_hash, role FROM users WHERE email = ?",
+            (email.strip().lower(),),
+        ).fetchone()
+    if user is None or not check_password_hash(user["password_hash"], password):
+        return jsonify({"error": "Invalid email or password."}), 401
+    return auth_user_response(user)
+
+
+@app.route("/api/auth/me", methods=["GET"])
+@authenticated()
+def auth_me():
+    return jsonify({
+        "user": {
+            "email": g.current_user["email"],
+            "role": g.current_user["role"],
+        }
+    })
+
+
+@app.route("/api/admin/users", methods=["GET"])
+@authenticated(required_role="admin")
+def admin_users():
+    with closing(auth_database()) as db:
+        users = db.execute(
+            "SELECT id, email, role, created_at FROM users ORDER BY created_at DESC"
+        ).fetchall()
+    return jsonify({
+        "users": [dict(user) for user in users],
+        "total": len(users),
+    })
+
 
 @app.route("/api/health", methods=["GET"])
 def health():
@@ -358,9 +671,15 @@ out center tags;
 
 
 @app.route("/api/analyze", methods=["POST"])
+@authenticated()
 def analyze():
     audio_file = request.files.get("audio")
     image_file = request.files.get("image")
+    image_mime_type = ""
+    if image_file and image_file.filename:
+        image_mime_type = (image_file.mimetype or "").lower()
+        if image_mime_type not in ("image/jpeg", "image/png", "image/webp"):
+            return jsonify({"error": "Image must be JPEG, PNG, or WEBP."}), 400
 
     # 1. Speech → Text
     speech_text = ""
@@ -396,10 +715,12 @@ def analyze():
                 b64 = base64.b64encode(img_f.read()).decode("utf-8")
             user_content.append({
                 "type": "image_url",
-                "image_url": {"url": f"data:image/jpeg;base64,{b64}"},
+                "image_url": {"url": f"data:{image_mime_type};base64,{b64}"},
             })
         except Exception as e:
-            logger.warning(f"Image encoding failed: {e}")
+            logger.warning("Image encoding failed: %s", e)
+            image_path.unlink(missing_ok=True)
+            return jsonify({"error": "Could not read the uploaded image."}), 400
 
     # 3. Agentic MCP loop — LLM decides which tools to call
     try:
@@ -411,15 +732,15 @@ def analyze():
             image_path.unlink(missing_ok=True)
 
     # 4. Severity classification ← NEW
-    severity_result = classify_severity(user_query, doctor_response)
-    severity        = severity_result.get("severity", "mild")
+    severity_result = classify_severity(user_query, doctor_response, user_content)
+    severity        = severity_result["severity"]
     logger.info(f"Severity: {severity} — {severity_result.get('reason', '')}")
 
-    # 5. Auto emergency call if CRITICAL and contact number provided ← NEW
+    # 5. Auto emergency call for moderate or critical results when a contact is provided.
     emergency_result = None
     auto_called      = False
-    if severity == "critical" and emergency_contact:
-        logger.warning(f"CRITICAL condition detected — auto-calling {emergency_contact}")
+    if severity in ("moderate", "critical") and emergency_contact:
+        logger.warning(f"{severity.upper()} condition detected — auto-calling emergency contact")
         summary_for_call = (
             f"Patient ({patient_name}) reported: {user_query[:200]}. "
             f"Doctor assessment: {doctor_response[:250]}."
@@ -429,7 +750,7 @@ def analyze():
             patient_name = patient_name,
             to_number    = emergency_contact,
         )
-        auto_called = emergency_result.get("success", False)
+        auto_called = bool(emergency_result.get("call_sid"))
         logger.info(f"Auto-call result: {emergency_result}")
 
     # 6. TTS
@@ -459,8 +780,11 @@ def analyze():
         "tool_call_count":  len(tool_log),
         # severity fields ↓
         "severity":         severity,
+        "severity_confidence": severity_result["confidence"],
         "severity_reason":  severity_result.get("reason", ""),
         "severity_keywords":severity_result.get("keywords", []),
+        "image_findings":   severity_result.get("image_findings", ""),
+        "recommended_action": severity_result.get("recommended_action", ""),
         "auto_called":      auto_called,
         "emergency_result": emergency_result,
     })
@@ -476,6 +800,7 @@ def serve_audio(filename):
 # ---------------------------------------------------------------------------
 
 @app.route("/api/emergency/trigger", methods=["POST"])
+@authenticated()
 def emergency_trigger():
     """
     Trigger an emergency call + SMS.
@@ -527,6 +852,7 @@ def emergency_status_callback():
 
 
 @app.route("/api/emergency/call-status/<call_sid>", methods=["GET"])
+@authenticated()
 def emergency_call_status(call_sid: str):
     """Poll the live status of a specific call SID."""
     return jsonify(ec.get_call_status(call_sid))
@@ -542,6 +868,15 @@ def emergency_config():
 @app.route("/<path:path>")
 def serve_frontend(path):
     static_dir = Path("static")
+    auth_pages = {
+        "login": "login.html",
+        "signup": "signup.html",
+        "admin/login": "admin-login.html",
+        "admin": "admin.html",
+    }
+    if path in auth_pages:
+        return send_file(str(static_dir / auth_pages[path]))
+
     target = static_dir / path if path else static_dir / "index.html"
     if target.exists():
         return send_file(str(target))

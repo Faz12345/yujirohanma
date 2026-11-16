@@ -1,0 +1,31 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Admin sign in | MediBot</title>
+  <link rel="stylesheet" href="/static/auth.css" />
+</head>
+<body data-page="admin-login">
+  <main class="card">
+    <div class="brand">MediBot · Administration</div>
+    <h1>Administrator sign in</h1>
+    <p class="description">Use the administrator email and password configured on the server.</p>
+    <form id="auth-form">
+      <label>Administrator email
+        <input id="email" type="email" autocomplete="username" maxlength="254" required />
+      </label>
+      <label>Password
+        <input id="password" type="password" autocomplete="current-password" maxlength="128" required />
+      </label>
+      <div class="message" id="message" role="status" aria-live="polite"></div>
+      <button type="submit">Sign in as admin</button>
+    </form>
+    <div class="links">
+      <div><a href="/login">Patient sign in</a></div>
+      <div><a href="/">Back to MediBot</a></div>
+    </div>
+  </main>
+  <script src="/static/auth.js"></script>
+</body>
+</html>

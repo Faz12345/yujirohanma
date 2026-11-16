@@ -1,0 +1,34 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Create account | MediBot</title>
+  <link rel="stylesheet" href="/static/auth.css" />
+</head>
+<body data-page="signup">
+  <main class="card">
+    <div class="brand">MediBot</div>
+    <h1>Create your account</h1>
+    <p class="description">Your password is securely hashed before it is stored.</p>
+    <form id="auth-form">
+      <label>Email address
+        <input id="email" type="email" autocomplete="email" maxlength="254" required />
+      </label>
+      <label>Password (at least 8 characters)
+        <input id="password" type="password" autocomplete="new-password" minlength="8" maxlength="128" required />
+      </label>
+      <label>Confirm password
+        <input id="confirm-password" type="password" autocomplete="new-password" minlength="8" maxlength="128" required />
+      </label>
+      <div class="message" id="message" role="status" aria-live="polite"></div>
+      <button type="submit">Create account</button>
+    </form>
+    <div class="links">
+      <div>Already registered?<a href="/login">Sign in</a></div>
+      <div><a href="/">Back to MediBot</a></div>
+    </div>
+  </main>
+  <script src="/static/auth.js"></script>
+</body>
+</html>
