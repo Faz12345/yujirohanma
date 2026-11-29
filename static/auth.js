@@ -10,13 +10,16 @@ function clearSession() {
 
 function logout() {
   clearSession();
-  window.location.assign('/admin/login');
+  fetch('/api/auth/logout', { method: 'POST' })
+    .finally(() => window.location.assign('/login'));
 }
 
 async function submitCredentials(event) {
   event.preventDefault();
   const form = event.currentTarget;
   const page = document.body.dataset.page;
+  const name = page === 'signup' ? document.getElementById('name').value.trim() : undefined;
+  const phone = page === 'signup' ? document.getElementById('phone').value.trim() : undefined;
   const email = document.getElementById('email').value.trim();
   const password = document.getElementById('password').value;
   const button = form.querySelector('button[type="submit"]');
@@ -33,7 +36,7 @@ async function submitCredentials(event) {
     const response = await fetch(`/api/auth/${page === 'signup' ? 'signup' : 'login'}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ email, password }),
+      body: JSON.stringify({ name, phone, email, password }),
     });
     const data = await response.json();
     if (!response.ok) throw new Error(data.error || 'Authentication failed.');
@@ -68,18 +71,28 @@ async function loadAdminPage() {
     }
     document.getElementById('admin-email').textContent = identityData.user.email;
 
-    const response = await fetch('/api/admin/users', { headers });
+    const response = await fetch('/api/admin/queries', { headers });
     const data = await response.json();
-    if (!response.ok) throw new Error(data.error || 'Could not load user accounts.');
-    document.getElementById('user-count').textContent = `${data.total} accounts`;
+    if (!response.ok) throw new Error(data.error || 'Could not load patient queries.');
+    document.getElementById('user-count').textContent = `${data.total} patient queries`;
 
-    const body = document.getElementById('users');
+    const body = document.getElementById('queries');
     body.replaceChildren();
-    data.users.forEach(user => {
+    data.queries.forEach(query => {
       const row = document.createElement('tr');
-      [user.email, user.role, new Date(user.created_at).toLocaleString()].forEach(value => {
+      [
+        new Date(query.created_at).toLocaleString(),
+        query.name,
+        query.phone,
+        query.email,
+        query.query,
+        query.doctor_response,
+        `${query.severity} (${query.confidence} confidence)`,
+        query.recommended_action,
+        query.emergency_contact || '—',
+      ].forEach(value => {
         const cell = document.createElement('td');
-        cell.textContent = value;
+        cell.textContent = value || '—';
         row.appendChild(cell);
       });
       body.appendChild(row);
@@ -98,7 +111,4 @@ document.addEventListener('DOMContentLoaded', () => {
 
   const form = document.getElementById('auth-form');
   form.addEventListener('submit', submitCredentials);
-  if (new URLSearchParams(window.location.search).has('reason')) {
-    showMessage('Please sign in with an administrator account.');
-  }
 });

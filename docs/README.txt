@@ -1,5 +1,17 @@
 Drop PDF or TXT medical reference documents here.
-MediBot indexes them alongside live PubMed / OpenFDA / RxNorm APIs.
+MediBot indexes these documents in a persistent ChromaDB collection alongside
+live PubMed / OpenFDA / RxNorm APIs. The default database directory is
+chroma_data/; set CHROMA_DB_PATH to change it. ChromaDB may download its default
+embedding model the first time documents are indexed. On Linux, the app uses
+pysqlite3-binary automatically when the system SQLite is older than 3.35.
+
+Performance services
+--------------------
+Set REDIS_URL to a reachable Redis instance (default:
+redis://localhost:6379/0). Redis caches public PubMed, drug-label, and condition
+lookup results for 15–60 minutes. Generated patient-specific responses are not
+cached. If Redis is unavailable, the application logs a warning and continues
+without the cache.
 
 Authentication setup
 --------------------
@@ -14,9 +26,8 @@ For example, add ADMIN_EMAIL=admin@example.com and ADMIN_PASSWORD=<your private
 password> to .env. Do not send the password in chat or commit it.
 
 The admin email and password are read from .env. Patient accounts are stored in
-users.sqlite3 with password hashes, not plaintext passwords. The admin user list
-shows account email, role, and creation time; it does not expose passwords or
-medical queries.
+users.sqlite3 with password hashes, not plaintext passwords. The admin
+dashboard shows the submitted patient queries and their associated details.
 
 Emergency calling
 -----------------

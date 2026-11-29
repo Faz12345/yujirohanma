@@ -3,7 +3,7 @@ mcp_server.py — MCP server for MediBot.
 
 Tool registry (6 tools, LLM decides which to call):
 
-  LOCAL (uploaded docs, TF-IDF):
+  LOCAL (uploaded docs, ChromaDB):
     - search_local_knowledge(query, top_k)
     - list_documents()
     - get_document_summary(document_name)
@@ -21,15 +21,35 @@ Priority (described in tool descriptions so LLM decides):
 """
 
 from __future__ import annotations
-import os, re, json, logging, time
+import os, re, json, logging, time, hashlib
+import sqlite3
+import sys
 from pathlib import Path
 from urllib.parse import quote
 
+def _ensure_chroma_sqlite():
+    if sqlite3.sqlite_version_info >= (3, 35, 0):
+        return sqlite3
+    try:
+        import pysqlite3
+    except ImportError as exc:
+        raise RuntimeError(
+            "ChromaDB requires SQLite >= 3.35. Install pysqlite3-binary or upgrade system SQLite."
+        ) from exc
+    if pysqlite3.sqlite_version_info < (3, 35, 0):
+        raise RuntimeError(
+            f"ChromaDB requires SQLite >= 3.35; pysqlite3 provides {pysqlite3.sqlite_version}."
+        )
+    sys.modules["sqlite3"] = pysqlite3
+    return pysqlite3
+
+
+sqlite3 = _ensure_chroma_sqlite()
+import chromadb
 import pdfplumber
-import numpy as np
 import urllib.request
-from sklearn.feature_extraction.text import TfidfVectorizer
-from sklearn.metrics.pairwise import cosine_similarity
+import redis
+from redis.exceptions import RedisError
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
 logger = logging.getLogger(__name__)
@@ -98,55 +118,85 @@ def _load_document(path: str) -> str:
 
 class _DocStore:
     def __init__(self):
-        self.chunks: list[str] = []
-        self.sources: list[str] = []
         self.doc_texts: dict[str, str] = {}
-        self._vectorizer: TfidfVectorizer | None = None
-        self._matrix = None
+        storage_path = Path(os.environ.get(
+            "CHROMA_DB_PATH", Path(__file__).resolve().parent / "chroma_data"
+        ))
+        self.client = chromadb.PersistentClient(path=str(storage_path))
+        self.collection = self.client.get_or_create_collection(
+            name="medibot_medical_documents",
+            metadata={"hnsw:space": "cosine"},
+        )
 
     def add(self, file_path: str, label: str | None = None) -> int:
         label = label or Path(file_path).name
         raw = _load_document(file_path)
         self.doc_texts[label] = raw
         new_chunks = _split_into_chunks(raw)
-        self.chunks.extend(new_chunks)
-        self.sources.extend([label] * len(new_chunks))
-        self._rebuild()
+        content_hash = hashlib.sha256(raw.encode("utf-8")).hexdigest()
+        existing = self.collection.get(
+            where={"source": label},
+            include=["metadatas"],
+        ).get("metadatas") or []
+        if len(existing) == len(new_chunks) and all(
+            metadata.get("content_hash") == content_hash for metadata in existing
+        ):
+            return len(new_chunks)
+
+        self.collection.delete(where={"source": label})
+        if new_chunks:
+            ids = [
+                hashlib.sha256(f"{label}:{index}".encode("utf-8")).hexdigest()
+                for index in range(len(new_chunks))
+            ]
+            self.collection.add(
+                ids=ids,
+                documents=new_chunks,
+                metadatas=[
+                    {
+                        "source": label,
+                        "chunk_index": index,
+                        "content_hash": content_hash,
+                    }
+                    for index in range(len(new_chunks))
+                ],
+            )
         logger.info(f"DocStore: '{label}' → {len(new_chunks)} chunks")
         return len(new_chunks)
 
-    def _rebuild(self):
-        if not self.chunks:
-            return
-        self._vectorizer = TfidfVectorizer(
-            ngram_range=(1, 2), max_features=20_000,
-            sublinear_tf=True, stop_words="english",
-        )
-        self._matrix = self._vectorizer.fit_transform(self.chunks)
-
     def search(self, query: str, top_k: int = 5) -> list[dict]:
-        if not self.chunks or self._vectorizer is None:
+        count = self.collection.count()
+        if count == 0:
             return []
-        q_vec = self._vectorizer.transform([query])
-        sims: np.ndarray = cosine_similarity(q_vec, self._matrix).flatten()
-        indices = np.argsort(sims)[::-1][:top_k]
+        result = self.collection.query(
+            query_texts=[query],
+            n_results=min(max(top_k, 1), count),
+            include=["documents", "metadatas", "distances"],
+        )
         results = []
-        for idx in indices:
-            score = float(sims[idx])
+        documents = (result.get("documents") or [[]])[0]
+        metadatas = (result.get("metadatas") or [[]])[0]
+        distances = (result.get("distances") or [[]])[0]
+        for text, metadata, distance in zip(documents, metadatas, distances):
+            score = 1.0 - float(distance)
             if score < 0.01:
                 continue
             results.append({
-                "source": self.sources[idx],
+                "source": metadata["source"],
                 "score": round(score, 4),
-                "text": self.chunks[idx],
+                "text": text,
             })
         return results
 
     def list_docs(self) -> list[str]:
-        return list(self.doc_texts.keys())
+        return list(self.doc_texts)
 
     def get_full_text(self, label: str) -> str | None:
         return self.doc_texts.get(label)
+
+    @property
+    def total_chunks(self) -> int:
+        return self.collection.count()
 
 
 _store = _DocStore()
@@ -176,6 +226,64 @@ _bootstrap()
 # ---------------------------------------------------------------------------
 # External API implementations
 # ---------------------------------------------------------------------------
+
+class _RedisToolCache:
+    TTL_SECONDS = {
+        "search_pubmed": 900,
+        "lookup_drug": 3600,
+        "lookup_condition": 3600,
+    }
+
+    def __init__(self):
+        self.client = redis.Redis.from_url(
+            os.environ.get("REDIS_URL", "redis://localhost:6379/0"),
+            decode_responses=True,
+            socket_connect_timeout=0.25,
+            socket_timeout=0.5,
+        )
+        self.available: bool | None = None
+
+    def _key(self, name: str, arguments: dict) -> str:
+        payload = json.dumps(
+            arguments, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+        )
+        digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()
+        return f"medibot:public-tool:v1:{name}:{digest}"
+
+    def get(self, name: str, arguments: dict) -> str | None:
+        if name not in self.TTL_SECONDS or self.available is False:
+            return None
+        try:
+            value = self.client.get(self._key(name, arguments))
+            self.available = True
+            return value
+        except RedisError as exc:
+            self.available = False
+            logger.warning("Redis lookup cache unavailable; bypassing cache: %s", exc)
+            return None
+
+    def set(self, name: str, arguments: dict, value: str) -> None:
+        if name not in self.TTL_SECONDS or self.available is False:
+            return
+        try:
+            self.client.set(
+                self._key(name, arguments),
+                value,
+                ex=self.TTL_SECONDS[name],
+            )
+            self.available = True
+        except RedisError as exc:
+            self.available = False
+            logger.warning("Redis lookup cache unavailable; bypassing cache: %s", exc)
+
+    def status(self) -> str:
+        if self.available is None:
+            return "not checked"
+        return "available" if self.available else "unavailable"
+
+
+_tool_cache = _RedisToolCache()
+
 
 PUBMED_BASE  = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils"
 OPENFDA_BASE = "https://api.fda.gov"
@@ -436,6 +544,22 @@ MCP_TOOLS: list[dict] = [
 # ---------------------------------------------------------------------------
 
 def dispatch_tool(name: str, arguments: dict) -> str:
+    cached = _tool_cache.get(name, arguments)
+    if cached is not None:
+        logger.info("Public lookup cache hit: %s", name)
+        return cached
+    result = _dispatch_tool_uncached(name, arguments)
+    if name in _tool_cache.TTL_SECONDS:
+        try:
+            decoded = json.loads(result)
+        except json.JSONDecodeError:
+            decoded = {"error": "Invalid tool result"}
+        if not isinstance(decoded, dict) or "error" not in decoded:
+            _tool_cache.set(name, arguments, result)
+    return result
+
+
+def _dispatch_tool_uncached(name: str, arguments: dict) -> str:
     logger.info(f"Dispatching tool: {name}({list(arguments.keys())})")
     try:
         # LOCAL
@@ -454,7 +578,7 @@ def dispatch_tool(name: str, arguments: dict) -> str:
             docs = _store.list_docs()
             return json.dumps({
                 "documents": docs,
-                "total_chunks": len(_store.chunks),
+                "total_chunks": _store.total_chunks,
                 "message": f"{len(docs)} local document(s) loaded." if docs else "No local documents uploaded yet.",
             })
 
@@ -519,12 +643,20 @@ def dispatch_tool(name: str, arguments: dict) -> str:
 
 def add_document(file_path: str, label: str | None = None) -> dict:
     n = _store.add(file_path, label)
-    return {"chunks_added": n, "total_chunks": len(_store.chunks), "documents": _store.list_docs()}
+    return {
+        "chunks_added": n,
+        "total_chunks": _store.total_chunks,
+        "documents": _store.list_docs(),
+    }
 
 
 def store_summary() -> dict:
     return {
-        "total_chunks":  len(_store.chunks),
+        "total_chunks":  _store.total_chunks,
         "documents":     _store.list_docs(),
         "external_apis": ["PubMed (NIH)", "OpenFDA (FDA)", "RxNorm (NIH)"],
     }
+
+
+def cache_status() -> str:
+    return _tool_cache.status()

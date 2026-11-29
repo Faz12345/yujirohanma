@@ -2,14 +2,15 @@
 server.py — Flask backend for MediBot (MCP + Twilio Emergency edition).
 
 Endpoints:
-  GET  /                              → serve index.html
+  GET  /                              → authenticated patient chatbot
   GET  /login                         → user login page
   GET  /signup                        → user signup page
   GET  /admin/login                   → admin login page
-  GET  /admin                         → admin user directory
+  GET  /admin                         → admin patient-query dashboard
   POST /api/auth/signup               → create a user account and issue a JWT
   POST /api/auth/login                → authenticate a user or configured admin
   GET  /api/admin/users               → list accounts (admin only)
+  GET  /api/admin/queries             → list patient queries (admin only)
   GET  /api/health                    → key + store + Twilio status
   GET  /api/docs                      → list loaded documents & chunk count
   POST /api/upload-doc                → upload PDF/TXT into MCP store
@@ -38,7 +39,10 @@ from functools import wraps
 from pathlib import Path
 
 import jwt
-from flask import Flask, request, jsonify, send_file, send_from_directory, g
+from flask import (
+    Flask, g, jsonify, redirect, render_template, request,
+    send_from_directory, url_for,
+)
 from dotenv import load_dotenv
 from groq import Groq
 from werkzeug.security import check_password_hash, generate_password_hash
@@ -55,7 +59,7 @@ from voice_of_the_doctor import text_to_speech_with_gtts, text_to_speech_with_el
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 logger = logging.getLogger(__name__)
 
-app = Flask(__name__, static_folder="static", template_folder="static")
+app = Flask(__name__, static_folder="static", template_folder="templates")
 
 # ── authentication ───────────────────────────────────────────────────────────
 AUTH_DB_PATH = Path(os.environ.get(
@@ -67,6 +71,7 @@ JWT_LIFETIME = timedelta(hours=8)
 ADMIN_EMAIL = os.environ.get("ADMIN_EMAIL", "").strip().lower()
 ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "")
 EMAIL_PATTERN = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+PHONE_PATTERN = re.compile(r"^\+?[0-9][0-9 ()-]{6,19}$")
 
 
 def auth_database():
@@ -82,9 +87,37 @@ def initialize_auth_database():
             CREATE TABLE IF NOT EXISTS users (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 email TEXT NOT NULL UNIQUE COLLATE NOCASE,
+                name TEXT NOT NULL DEFAULT '',
+                phone TEXT NOT NULL DEFAULT '',
                 password_hash TEXT NOT NULL,
                 role TEXT NOT NULL DEFAULT 'user'
                     CHECK (role IN ('user', 'admin')),
+                created_at TEXT NOT NULL
+            )
+        """)
+        user_columns = {
+            column["name"] for column in db.execute("PRAGMA table_info(users)")
+        }
+        if "name" not in user_columns:
+            db.execute("ALTER TABLE users ADD COLUMN name TEXT NOT NULL DEFAULT ''")
+        if "phone" not in user_columns:
+            db.execute("ALTER TABLE users ADD COLUMN phone TEXT NOT NULL DEFAULT ''")
+
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS patient_queries (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL REFERENCES users(id),
+                name TEXT NOT NULL,
+                phone TEXT NOT NULL,
+                email TEXT NOT NULL,
+                query TEXT NOT NULL,
+                doctor_response TEXT NOT NULL,
+                severity TEXT NOT NULL,
+                confidence TEXT NOT NULL,
+                reason TEXT NOT NULL,
+                recommended_action TEXT NOT NULL,
+                emergency_contact TEXT NOT NULL,
+                tools_used TEXT NOT NULL,
                 created_at TEXT NOT NULL
             )
         """)
@@ -161,7 +194,7 @@ def authenticated(required_role=None):
 
             with closing(auth_database()) as db:
                 user = db.execute(
-                    "SELECT id, email, role FROM users WHERE id = ?", (user_id,)
+                    "SELECT id, email, name, phone, role FROM users WHERE id = ?", (user_id,)
                 ).fetchone()
 
             if user is None or user["role"] != claims.get("role"):
@@ -176,12 +209,51 @@ def authenticated(required_role=None):
 
 
 def auth_user_response(user):
-    return jsonify({
+    response = jsonify({
         "access_token": issue_access_token(user),
         "token_type": "Bearer",
         "expires_in": int(JWT_LIFETIME.total_seconds()),
-        "user": {"email": user["email"], "role": user["role"]},
+        "user": {
+            "email": user["email"],
+            "name": user["name"],
+            "phone": user["phone"],
+            "role": user["role"],
+        },
     })
+    response.set_cookie(
+        "medibot_access_token",
+        response.json["access_token"],
+        max_age=int(JWT_LIFETIME.total_seconds()),
+        httponly=True,
+        secure=request.is_secure,
+        samesite="Lax",
+        path="/",
+    )
+    return response
+
+
+def page_user_from_cookie():
+    token = request.cookies.get("medibot_access_token", "")
+    if not token or not authentication_configured():
+        return None
+    try:
+        claims = jwt.decode(
+            token,
+            JWT_SECRET_KEY,
+            algorithms=[JWT_ALGORITHM],
+            options={"require": ["sub", "role", "iat", "exp"]},
+        )
+        user_id = int(claims["sub"])
+    except (jwt.InvalidTokenError, TypeError, ValueError):
+        return None
+
+    with closing(auth_database()) as db:
+        user = db.execute(
+            "SELECT id, email, name, phone, role FROM users WHERE id = ?", (user_id,)
+        ).fetchone()
+    if user is None or user["role"] != claims.get("role"):
+        return None
+    return user
 
 
 # ── directories ──────────────────────────────────────────────────────────────
@@ -462,12 +534,21 @@ def auth_signup():
     data = request.get_json(silent=True)
     if not isinstance(data, dict):
         return jsonify({"error": "A JSON request body is required."}), 400
+    name = data.get("name")
+    phone = data.get("phone")
     email = data.get("email")
     password = data.get("password")
-    if not isinstance(email, str) or not isinstance(password, str):
-        return jsonify({"error": "Email and password are required."}), 400
+    if not all(isinstance(value, str) for value in (name, phone, email, password)):
+        return jsonify({"error": "Name, phone, email, and password are required."}), 400
 
+    name = name.strip()
+    phone = phone.strip()
     email = email.strip().lower()
+    if not name or len(name) > 100:
+        return jsonify({"error": "Name must be between 1 and 100 characters."}), 400
+    phone_digits = re.sub(r"\D", "", phone)
+    if not PHONE_PATTERN.fullmatch(phone) or not 7 <= len(phone_digits) <= 15:
+        return jsonify({"error": "Enter a valid phone number."}), 400
     if len(email) > 254 or not EMAIL_PATTERN.fullmatch(email):
         return jsonify({"error": "Enter a valid email address."}), 400
     if len(password) < 8 or len(password.encode("utf-8")) > 128:
@@ -476,15 +557,21 @@ def auth_signup():
     try:
         with closing(auth_database()) as db, db:
             cursor = db.execute(
-                "INSERT INTO users (email, password_hash, created_at) VALUES (?, ?, ?)",
+                """
+                INSERT INTO users (email, name, phone, password_hash, created_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
                 (
                     email,
+                    name,
+                    phone,
                     generate_password_hash(password),
                     datetime.now(timezone.utc).isoformat(timespec="seconds"),
                 ),
             )
             user = db.execute(
-                "SELECT id, email, role FROM users WHERE id = ?", (cursor.lastrowid,)
+                "SELECT id, email, name, phone, role FROM users WHERE id = ?",
+                (cursor.lastrowid,),
             ).fetchone()
     except sqlite3.IntegrityError:
         return jsonify({"error": "An account with that email already exists."}), 409
@@ -509,12 +596,19 @@ def auth_login():
 
     with closing(auth_database()) as db:
         user = db.execute(
-            "SELECT id, email, password_hash, role FROM users WHERE email = ?",
+            "SELECT id, email, name, phone, password_hash, role FROM users WHERE email = ?",
             (email.strip().lower(),),
         ).fetchone()
     if user is None or not check_password_hash(user["password_hash"], password):
         return jsonify({"error": "Invalid email or password."}), 401
     return auth_user_response(user)
+
+
+@app.route("/api/auth/logout", methods=["POST"])
+def auth_logout():
+    response = jsonify({"ok": True})
+    response.delete_cookie("medibot_access_token", path="/")
+    return response
 
 
 @app.route("/api/auth/me", methods=["GET"])
@@ -523,6 +617,8 @@ def auth_me():
     return jsonify({
         "user": {
             "email": g.current_user["email"],
+            "name": g.current_user["name"],
+            "phone": g.current_user["phone"],
             "role": g.current_user["role"],
         }
     })
@@ -541,6 +637,25 @@ def admin_users():
     })
 
 
+@app.route("/api/admin/queries", methods=["GET"])
+@authenticated(required_role="admin")
+def admin_queries():
+    with closing(auth_database()) as db:
+        queries = db.execute(
+            """
+            SELECT id, name, phone, email, query, doctor_response, severity,
+                   confidence, reason, recommended_action, emergency_contact,
+                   tools_used, created_at
+            FROM patient_queries
+            ORDER BY created_at DESC, id DESC
+            """
+        ).fetchall()
+    items = [dict(query) for query in queries]
+    for item in items:
+        item["tools_used"] = json.loads(item["tools_used"])
+    return jsonify({"queries": items, "total": len(items)})
+
+
 @app.route("/api/health", methods=["GET"])
 def health():
     groq_key = os.environ.get("GROQ_API_KEY", "")
@@ -555,7 +670,12 @@ def health():
         "mcp_local_tools":    local_tools,
         "mcp_external_tools": external_tools,
         "external_apis":      summary.get("external_apis", []),
-        "local_store":        {"documents": summary["documents"], "total_chunks": summary["total_chunks"]},
+        "local_store":        {
+            "vector_db": "ChromaDB",
+            "documents": summary["documents"],
+            "total_chunks": summary["total_chunks"],
+        },
+        "redis_tool_cache":   mcp.cache_status(),
         "twilio":             ec.config_status(),
     })
 
@@ -699,7 +819,7 @@ def analyze():
 
     typed_text        = request.form.get("text", "").strip()
     emergency_contact = request.form.get("emergency_contact", "").strip()  # ← NEW
-    patient_name      = request.form.get("patient_name", "the patient").strip()
+    patient_name      = g.current_user["name"] or "the patient"
     user_query        = (speech_text + " " + typed_text).strip() or "Please analyze my image."
 
     # 2. Build user content (text + optional image for multimodal)
@@ -771,6 +891,32 @@ def analyze():
         audio_url = f"/api/audio/{audio_name}"
     except Exception as e:
         logger.warning(f"TTS failed: {e}")
+
+    with closing(auth_database()) as db, db:
+        db.execute(
+            """
+            INSERT INTO patient_queries (
+                user_id, name, phone, email, query, doctor_response, severity,
+                confidence, reason, recommended_action, emergency_contact,
+                tools_used, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                g.current_user["id"],
+                patient_name,
+                g.current_user["phone"],
+                g.current_user["email"],
+                user_query,
+                doctor_response,
+                severity,
+                severity_result["confidence"],
+                severity_result.get("reason", ""),
+                severity_result.get("recommended_action", ""),
+                emergency_contact,
+                json.dumps([tool["tool"] for tool in tool_log]),
+                datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            ),
+        )
 
     return jsonify({
         "speech_text":      speech_text,
@@ -864,23 +1010,48 @@ def emergency_config():
     return jsonify(ec.config_status())
 
 
-@app.route("/", defaults={"path": ""})
-@app.route("/<path:path>")
-def serve_frontend(path):
-    static_dir = Path("static")
-    auth_pages = {
-        "login": "login.html",
-        "signup": "signup.html",
-        "admin/login": "admin-login.html",
-        "admin": "admin.html",
-    }
-    if path in auth_pages:
-        return send_file(str(static_dir / auth_pages[path]))
+@app.route("/")
+def serve_chat():
+    user = page_user_from_cookie()
+    if user is None:
+        return redirect(url_for("login_page"))
+    if user["role"] == "admin":
+        return redirect(url_for("admin_page"))
+    return render_template("index.html", user=user)
 
-    target = static_dir / path if path else static_dir / "index.html"
-    if target.exists():
-        return send_file(str(target))
-    return send_file(str(static_dir / "index.html"))
+
+@app.route("/login")
+def login_page():
+    user = page_user_from_cookie()
+    if user is not None:
+        return redirect(url_for("admin_page" if user["role"] == "admin" else "serve_chat"))
+    return render_template("login.html")
+
+
+@app.route("/signup")
+def signup_page():
+    user = page_user_from_cookie()
+    if user is not None:
+        return redirect(url_for("admin_page" if user["role"] == "admin" else "serve_chat"))
+    return render_template("signup.html")
+
+
+@app.route("/admin/login")
+def admin_login_page():
+    user = page_user_from_cookie()
+    if user is not None:
+        return redirect(url_for("admin_page" if user["role"] == "admin" else "serve_chat"))
+    return render_template("admin-login.html")
+
+
+@app.route("/admin")
+def admin_page():
+    user = page_user_from_cookie()
+    if user is None:
+        return redirect(url_for("admin_login_page"))
+    if user["role"] != "admin":
+        return redirect(url_for("serve_chat"))
+    return render_template("admin.html")
 
 
 if __name__ == "__main__":

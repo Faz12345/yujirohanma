@@ -3,28 +3,26 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Sign in | MediBot</title>
+  <title>Administrator sign in | MediBot</title>
   <link rel="stylesheet" href="/static/auth.css" />
 </head>
-<body data-page="login">
+<body data-page="admin-login">
   <main class="card">
-    <div class="brand">MediBot</div>
-    <h1>Welcome back</h1>
-    <p class="description">Sign in to continue to the medical assistant.</p>
+    <div class="brand">MediBot · Administration</div>
+    <h1>Administrator sign in</h1>
+    <p class="description">Use the administrator email and password configured on the server.</p>
     <form id="auth-form">
-      <label>Email address
-        <input id="email" type="email" autocomplete="email" maxlength="254" required />
+      <label>Administrator email
+        <input id="email" type="email" autocomplete="username" maxlength="254" required />
       </label>
       <label>Password
         <input id="password" type="password" autocomplete="current-password" maxlength="128" required />
       </label>
       <div class="message" id="message" role="status" aria-live="polite"></div>
-      <button type="submit">Sign in</button>
+      <button type="submit">Sign in as admin</button>
     </form>
     <div class="links">
-      <div>New to MediBot?<a href="/signup">Create an account</a></div>
-      <div>Administrator?<a href="/admin/login">Admin sign in</a></div>
-      <div><a href="/">Back to MediBot</a></div>
+      <div><a href="/login">Patient sign in</a></div>
     </div>
   </main>
   <script src="/static/auth.js"></script>

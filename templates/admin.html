@@ -3,25 +3,31 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Admin users | MediBot</title>
+  <title>Patient queries | MediBot</title>
   <link rel="stylesheet" href="/static/auth.css" />
 </head>
 <body data-page="admin">
-  <main class="card">
+  <main class="card admin-card">
     <div class="brand">MediBot · Administration</div>
     <header class="admin-header">
       <div>
-        <h1>User accounts</h1>
+        <h1>Patient queries</h1>
         <p class="description">Signed in as <span id="admin-email"></span></p>
       </div>
       <button type="button" onclick="logout()">Sign out</button>
     </header>
     <div class="message" id="message" role="status" aria-live="polite"></div>
-    <div id="user-count" class="description">Loading accounts…</div>
+    <div id="user-count" class="description">Loading patient queries…</div>
     <div class="table-wrap">
       <table>
-        <thead><tr><th>Email</th><th>Role</th><th>Created</th></tr></thead>
-        <tbody id="users"></tbody>
+        <thead>
+          <tr>
+            <th>Submitted</th><th>Patient</th><th>Phone</th><th>Email</th>
+            <th>Query</th><th>Assistant response</th><th>Severity</th>
+            <th>Next steps</th><th>Emergency contact</th>
+          </tr>
+        </thead>
+        <tbody id="queries"></tbody>
       </table>
     </div>
   </main>

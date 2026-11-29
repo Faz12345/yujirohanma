@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>MediBot — AI Medical Assistant</title>
+<title>MediBot — Patient Medical Assistant</title>
 <link rel="preconnect" href="https://fonts.googleapis.com" />
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
 <link href="https://fonts.googleapis.com/css2?family=DM+Mono:ital,wght@0,300;0,400;0,500;1,300&family=Syne:wght@400;600;700;800&family=Instrument+Serif:ital@0;1&display=swap" rel="stylesheet" />
@@ -1075,6 +1075,7 @@
     display: grid; grid-template-columns: 1fr 1fr; gap: 8px;
     padding: 0 16px 10px;
   }
+  .contact-field:last-child { grid-column: 1 / -1; }
   .contact-field { display: flex; flex-direction: column; gap: 4px; }
   .contact-label {
     font-size: 0.57rem; letter-spacing: 0.12em;
@@ -1150,9 +1151,8 @@
         <span id="twilioBadgeText">Twilio</span>
       </div>
       <nav class="account-links" aria-label="Account">
-        <a href="/login">Log in</a>
-        <a href="/signup">Sign up</a>
-        <a href="/admin/login">Admin</a>
+        <span>{{ user.name }}</span>
+        <a href="#" onclick="logout(); return false;">Sign out</a>
       </nav>
     </div>
   </header>
@@ -1287,8 +1287,12 @@
           <div class="contact-field">
             <label class="contact-label" for="patientNameField">Your Name</label>
             <input class="contact-input" id="patientNameField" type="text"
-              placeholder="e.g. Ravi Sharma"
-              oninput="this.classList.toggle('has-value', this.value.length > 0)" />
+              value="{{ user.name }}" readonly />
+          </div>
+          <div class="contact-field">
+            <label class="contact-label" for="userPhoneField">Phone Number</label>
+            <input class="contact-input" id="userPhoneField" type="tel"
+              value="{{ user.phone }}" readonly />
           </div>
           <div class="contact-field">
             <label class="contact-label" for="emergencyContactField">
@@ -1548,6 +1552,12 @@ function toast(msg, isErr = false) {
 
 /* ── Image handling ──────────────────────────────── */
 const AUTH_TOKEN_KEY = 'medibot_access_token';
+
+function logout() {
+  sessionStorage.removeItem(AUTH_TOKEN_KEY);
+  fetch('/api/auth/logout', { method: 'POST' })
+    .finally(() => window.location.assign('/login'));
+}
 
 function authHeaders(extra = {}) {
   const token = sessionStorage.getItem(AUTH_TOKEN_KEY);

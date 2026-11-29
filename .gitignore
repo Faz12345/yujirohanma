@@ -7,4 +7,5 @@ audio_out/
 uploads/
 users.sqlite3
 docs/*.pdf
+chroma_data/
 .DS_Store

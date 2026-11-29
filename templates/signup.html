@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Create account | MediBot</title>
+  <title>Create patient account | MediBot</title>
   <link rel="stylesheet" href="/static/auth.css" />
 </head>
 <body data-page="signup">
@@ -12,6 +12,12 @@
     <h1>Create your account</h1>
     <p class="description">Your password is securely hashed before it is stored.</p>
     <form id="auth-form">
+      <label>Full name
+        <input id="name" type="text" autocomplete="name" maxlength="100" required />
+      </label>
+      <label>Phone number
+        <input id="phone" type="tel" autocomplete="tel" maxlength="20" required />
+      </label>
       <label>Email address
         <input id="email" type="email" autocomplete="email" maxlength="254" required />
       </label>
@@ -26,7 +32,6 @@
     </form>
     <div class="links">
       <div>Already registered?<a href="/login">Sign in</a></div>
-      <div><a href="/">Back to MediBot</a></div>
     </div>
   </main>
   <script src="/static/auth.js"></script>
